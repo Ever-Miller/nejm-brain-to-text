@@ -127,7 +127,7 @@ class BrainToTextDataset(Dataset):
                         g = f[f'trial_{t:04d}']
 
                         # Remove features is neccessary 
-                        input_features = torch.from_numpy(g['input_features'][:]) # neural data
+                        input_features = torch.from_numpy(g['input_features'][:]).float() # neural data
                         if self.feature_subset:
                             input_features = input_features[:,self.feature_subset]
 

@@ -61,6 +61,8 @@ It needs PyTorch, omegaconf, h5py, scipy, pandas and tqdm. Settings are in [`mod
 python train.py --model cnn_gru --name cnn_gru_shared_day model.shared_day_layer=true
 ```
 
+If the GPU waits for data, `make_fast_copy.py` makes a copy of the dataset that is quicker to read. The notebook does this by itself.
+
 Each run saves its log, settings, `metrics.csv` and `results.json` in `runs/`. Add `--resume` to continue a run that was cut off.
 
 ## Limitations
