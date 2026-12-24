@@ -1,0 +1,21 @@
+# Settings shared by every model in the comparison. These are applied on top of
+# rnn_args.yaml (the UC Davis defaults), then the model's own file is applied on top of these.
+
+model:
+  shared_day_layer: false # true = one input layer for all days (day-layer ablation)
+
+# 64 trials per update, as in the UC Davis baseline: 32 at a time to fit on a 16 GB GPU, twice
+gpu_number: '0'
+accumulation_steps: 2
+num_training_batches: 40000 # 20,000 updates. Must be the same for every model being compared
+batches_per_train_log: 200
+batches_per_val_step: 2000 # keep this a multiple of accumulation_steps
+save_best_checkpoint: true
+
+dataset:
+  batch_size: 32
+  num_dataloader_workers: 2
+  data_transforms:
+    # hide up to 20 random stretches per trial, each up to 7.5% of its length (about half of it in total)
+    time_mask_n: 20
+    time_mask_max_frac: 0.075
