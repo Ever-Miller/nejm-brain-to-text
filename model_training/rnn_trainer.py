@@ -10,27 +10,38 @@ import pathlib
 import logging
 import sys
 import json
-import pickle
+import csv
 
 from dataset import BrainToTextDataset, train_test_split_indicies
 from data_augmentations import gauss_smooth
 
-import torchaudio.functional as F # for edit distance
 from omegaconf import OmegaConf
 
 torch.set_float32_matmul_precision('high') # makes float32 matmuls faster on some GPUs
 torch.backends.cudnn.deterministic = True # makes training more reproducible
 torch._dynamo.config.cache_size_limit = 64
 
-from rnn_model import GRUDecoder
-from my_train import CnnDecoder, CnnTransformerDecoder, CnnGruDecoder
+from my_train import build_model, CnnTransformerDecoder
 from evaluate_model_helpers import LOGIT_TO_PHONEME
+
+
+def edit_distance(a, b):
+    ''' Fewest insertions, deletions and substitutions that turn sequence a into b '''
+    row = list(range(len(b) + 1))
+    for i, x in enumerate(a, 1):
+        diagonal, row[0] = row[0], i
+        for j, y in enumerate(b, 1):
+            diagonal, row[j] = row[j], min(row[j] + 1, row[j - 1] + 1, diagonal + (x != y))
+    return row[-1]
+
 
 class BrainToTextDecoder_Trainer:
     """
     This class will initialize and train a brain-to-text phoneme decoder
     
     Written by Nick Card and Zachery Fogg with reference to Stanford NPTL's decoding function
+    Changed by Ever Miller: models are chosen in the config, padding masks, time masking, float16 support,
+    gradient accumulation, resuming, and results saved at every validation step
     """
 
     def __init__(self, args):
@@ -49,6 +60,7 @@ class BrainToTextDecoder_Trainer:
 
         self.best_val_PER = torch.inf # track best PER for checkpointing
         self.best_val_loss = torch.inf # track best loss for checkpointing
+        self.best = None # results of the best validation step so far
 
         self.train_dataset = None 
         self.val_dataset = None 
@@ -57,13 +69,19 @@ class BrainToTextDecoder_Trainer:
 
         self.transform_args = self.args['dataset']['data_transforms']
 
+        # Continue an earlier run if it left a checkpoint behind
+        self.start_batch = 0
+        self.seconds_trained = 0.0
+        self.last_checkpoint_path = os.path.join(self.args['checkpoint_dir'], 'last_checkpoint')
+        resuming = self.args.get('resume', False) and os.path.exists(self.last_checkpoint_path)
+
         # Create output directory
         if args['mode'] == 'train':
-            os.makedirs(self.args['output_dir'], exist_ok=False)
+            os.makedirs(self.args['output_dir'], exist_ok=resuming)
 
         # Create checkpoint directory
         if args['save_best_checkpoint'] or args['save_all_val_steps'] or args['save_final_model']: 
-            os.makedirs(self.args['checkpoint_dir'], exist_ok=False)
+            os.makedirs(self.args['checkpoint_dir'], exist_ok=resuming)
 
         # Set up logging
         self.logger = logging.getLogger(__name__)
@@ -118,65 +136,10 @@ class BrainToTextDecoder_Trainer:
             random.seed(self.args['seed'])
             torch.manual_seed(self.args['seed'])
 
-        # Initialize the model 
-        # self.model = GRUDecoder(
-        #     neural_dim = self.args['model']['n_input_features'],
-        #     n_units = self.args['model']['n_units'],
-        #     n_days = len(self.args['dataset']['sessions']),
-        #     n_classes  = self.args['dataset']['n_classes'],
-        #     rnn_dropout = self.args['model']['rnn_dropout'], 
-        #     input_dropout = self.args['model']['input_network']['input_layer_dropout'], 
-        #     n_layers = self.args['model']['n_layers'],
-        #     patch_size = self.args['model']['patch_size'],
-        #     patch_stride = self.args['model']['patch_stride'],
-        # )
+        # Initialize the model named in the config
+        self.model = build_model(self.args)
 
-        self.model = CnnGruDecoder(
-            neural_dim = self.args['model']['n_input_features'],
-            n_units = self.args['model']['n_units'],
-            n_days = len(self.args['dataset']['sessions']),
-            n_classes  = self.args['dataset']['n_classes'],
-            rnn_dropout = self.args['model']['rnn_dropout'], 
-            input_dropout = self.args['model']['input_network']['input_layer_dropout'], 
-            n_layers = self.args['model']['n_layers'],
-            patch_size = self.args['model']['patch_size'],
-            patch_stride = self.args['model']['patch_stride'],
-        )
-
-        # self.model = CnnTransformerDecoder  (
-        #     neural_dim = self.args['model']['n_input_features'],
-        #     n_units = self.args['model']['n_units'],
-        #     n_days = len(self.args['dataset']['sessions']),
-        #     n_classes  = self.args['dataset']['n_classes'],
-        #     transformer_dropout = self.args['model']['transformer_dropout'],
-        #     input_dropout = self.args['model']['input_network']['input_layer_dropout'], 
-        #     conv_hidden_dim = self.args['model']['conv_hidden_dim'],
-        #     cnn_layers = self.args['model']['cnn_layers'],
-        #     n_layers = self.args['model']['n_layers'],
-        #     patch_size = self.args['model']['patch_size'],
-        #     patch_stride = self.args['model']['patch_stride'],
-        # )
-
-        # self.model = CnnGruDecoder  (
-        #     neural_dim = self.args['model']['n_input_features'],
-        #     n_units = self.args['model']['n_units'],
-        #     n_days = len(self.args['dataset']['sessions']),
-        #     n_classes  = self.args['dataset']['n_classes'],
-        #     rnn_dropout = self.args['model']['rnn_dropout'],
-        #     conv_hidden_dim = self.args['model']['conv_hidden_dim'],
-        #     cnn_layers = self.args['model']['cnn_layers'],
-        #     input_dropout = self.args['model']['input_network']['input_layer_dropout'], 
-        #     n_layers = self.args['model']['n_layers'],
-        #     patch_size = self.args['model']['patch_size'],
-        #     patch_stride = self.args['model']['patch_stride'],
-        # )
-
-
-        # Call torch.compile to speed up training
-        # Sself.logger.info("Using torch.compile")
-        # self.model = torch.compile(self.model)
-
-        self.logger.info(f"Initialized RNN decoding model")
+        self.logger.info(f"Initialized {self.args['model']['type']} model")
 
         self.logger.info(self.model)
 
@@ -226,6 +189,12 @@ class BrainToTextDecoder_Trainer:
             feature_subset = self.args['dataset']['feature_subset']
             self.logger.info(f'Using only a subset of features: {feature_subset}')
             
+        # Find out how far an earlier run got
+        checkpoint = None
+        if resuming:
+            checkpoint = torch.load(self.last_checkpoint_path, map_location='cpu', weights_only=False)
+            self.start_batch = checkpoint['next_batch']
+
         # train dataset and dataloader
         self.train_dataset = BrainToTextDataset(
             trial_indicies = train_trials,
@@ -240,9 +209,11 @@ class BrainToTextDecoder_Trainer:
         self.train_loader = DataLoader(
             self.train_dataset,
             batch_size = None, # Dataset.__getitem__() already returns batches
-            shuffle = self.args['dataset']['loader_shuffle'],
+            # the batches are decided in advance from the seed, so a resumed run picks up with the
+            # batches it had not seen yet, and every model trains on the same ones
+            sampler = range(self.start_batch, self.args['num_training_batches']),
             num_workers = self.args['dataset']['num_dataloader_workers'],
-            pin_memory = True 
+            pin_memory = self.device.type == 'cuda'
         )
 
         # val dataset and dataloader
@@ -261,7 +232,7 @@ class BrainToTextDecoder_Trainer:
             batch_size = None, # Dataset.__getitem__() already returns batches
             shuffle = False, 
             num_workers = 0,
-            pin_memory = True 
+            pin_memory = self.device.type == 'cuda'
         )
 
         self.logger.info("Successfully initialized datasets")
@@ -282,11 +253,7 @@ class BrainToTextDecoder_Trainer:
         else:
             raise ValueError(f"Invalid learning rate scheduler type: {self.args['lr_scheduler_type']}")
         
-        self.ctc_loss = torch.nn.CTCLoss(blank = 0, reduction = 'none', zero_infinity = False)
-
-        # If a checkpoint is provided, then load from checkpoint
-        if self.args['init_from_checkpoint']:
-            self.load_model_checkpoint(self.args['init_checkpoint_path'])
+        self.ctc_loss = torch.nn.CTCLoss(blank = 0, reduction = 'none', zero_infinity = True)
 
         # Set rnn and/or input layers to not trainable if specified 
         for name, param in self.model.named_parameters():
@@ -298,6 +265,18 @@ class BrainToTextDecoder_Trainer:
 
         # Send model to device 
         self.model.to(self.device)
+
+        # Mixed precision. bfloat16 is simplest, but older GPUs such as Kaggle's T4 don't support it
+        # in hardware. Those use float16, which needs a gradient scaler so small gradients don't become zero
+        self.use_amp = self.args['use_amp'] and self.device.type == 'cuda'
+        self.amp_dtype = torch.float32
+        if self.use_amp:
+            self.amp_dtype = torch.bfloat16 if torch.cuda.is_bf16_supported(including_emulation=False) else torch.float16
+        self.scaler = torch.amp.GradScaler('cuda', enabled = self.amp_dtype == torch.float16)
+        self.logger.info(f'Mixed precision: {self.amp_dtype if self.use_amp else "off"}')
+
+        if checkpoint is not None:
+            self.resume_from(checkpoint)
 
     def create_optimizer(self):
         '''
@@ -329,7 +308,7 @@ class BrainToTextDecoder_Trainer:
             betas = (self.args['beta0'], self.args['beta1']),
             eps = self.args['epsilon'],
             weight_decay = self.args['weight_decay'],
-            fused = True
+            fused = self.device.type == 'cuda'
         )
 
         return optim 
@@ -405,76 +384,65 @@ class BrainToTextDecoder_Trainer:
         
         return LambdaLR(optim, lr_lambdas, -1)
         
-    def load_model_checkpoint(self, load_path):
-        ''' 
-        Load a training checkpoint
+    def save_best_model(self):
         '''
-        checkpoint = torch.load(load_path, weights_only = False) # checkpoint is just a dict
-
-        self.model.load_state_dict(checkpoint['model_state_dict'])
-        self.optimizer.load_state_dict(checkpoint['optimizer_state_dict'])
-        self.learning_rate_scheduler.load_state_dict(checkpoint['scheduler_state_dict'])
-        self.best_val_PER = checkpoint['val_PER'] # best phoneme error rate
-        self.best_val_loss = checkpoint['val_loss'] if 'val_loss' in checkpoint.keys() else torch.inf
-
-        self.model.to(self.device)
-        
-        # Send optimizer params back to GPU
-        for state in self.optimizer.state.values():
-            for k, v in state.items():
-                if isinstance(v, torch.Tensor):
-                    state[k] = v.to(self.device)
-
-        self.logger.info("Loaded model from checkpoint: " + load_path)
-
-    def save_model_checkpoint(self, save_path, PER, loss):
+        Save the weights and settings of the best model so far, this is what my_eval.py loads
         '''
-        Save a training checkpoint
-        '''
+        torch.save({
+            'model_state_dict' : self.model.state_dict(),
+            'val_PER' : self.best_val_PER,
+            'val_loss' : self.best_val_loss,
+        }, os.path.join(self.args['checkpoint_dir'], 'best_checkpoint'))
+        self.logger.info("Saved new best model")
 
+    def save_last_checkpoint(self, next_batch, seconds_trained):
+        '''
+        Save everything needed to continue this run later
+        '''
         checkpoint = {
             'model_state_dict' : self.model.state_dict(),
             'optimizer_state_dict' : self.optimizer.state_dict(),
             'scheduler_state_dict' : self.learning_rate_scheduler.state_dict(),
-            'val_PER' : PER,
-            'val_loss' : loss
+            'scaler_state_dict' : self.scaler.state_dict(),
+            'next_batch' : next_batch,
+            'seconds_trained' : seconds_trained,
+            'best' : self.best,
+            'best_val_PER' : self.best_val_PER,
+            'best_val_loss' : self.best_val_loss,
         }
-        
-        torch.save(checkpoint, save_path)
-        
-        self.logger.info("Saved model to checkpoint: " + save_path)
+        # write to a temporary file first, so a crash can't leave a half-written checkpoint
+        torch.save(checkpoint, self.last_checkpoint_path + '.tmp')
+        os.replace(self.last_checkpoint_path + '.tmp', self.last_checkpoint_path)
 
-        # Save the args file alongside the checkpoint
-        with open(os.path.join(self.args['checkpoint_dir'], 'args.yaml'), 'w') as f:
-            OmegaConf.save(config=self.args, f=f)
+    def resume_from(self, checkpoint):
+        self.model.load_state_dict(checkpoint['model_state_dict'])
+        self.optimizer.load_state_dict(checkpoint['optimizer_state_dict'])
+        self.learning_rate_scheduler.load_state_dict(checkpoint['scheduler_state_dict'])
+        self.scaler.load_state_dict(checkpoint['scaler_state_dict'])
+        self.seconds_trained = checkpoint['seconds_trained']
+        self.best = checkpoint['best']
+        self.best_val_PER = checkpoint['best_val_PER']
+        self.best_val_loss = checkpoint['best_val_loss']
+        self.logger.info(f"Resuming at batch {self.start_batch} with best val PER {self.best_val_PER:.4f}")
 
-    def create_attention_mask(self, sequence_lengths):
+    def run_model(self, features, n_time_steps, day_indicies):
+        '''
+        Run the model on a padded batch. Training and validation both go through here so that
+        padding is always handled the same way. Returns the logits and the number of real windows per trial.
+        '''
+        patch_size, patch_stride = self.args['model']['patch_size'], self.args['model']['patch_stride']
+        n_windows = ((n_time_steps - patch_size) // patch_stride + 1).to(torch.int32)
 
-        max_length = torch.max(sequence_lengths).item()
+        # the Transformer looks at every window at once, so it has to be told which ones are padding.
+        # The other models only look backwards and never reach it
+        if isinstance(self.model, CnnTransformerDecoder):
+            max_windows = (features.shape[1] - patch_size) // patch_stride + 1
+            padding_mask = torch.arange(max_windows, device=features.device)[None] >= n_windows[:, None]
+            logits = self.model(features, day_indicies, padding_mask)
+        else:
+            logits = self.model(features, day_indicies)
 
-        batch_size = sequence_lengths.size(0)
-        
-        # Create a mask for valid key positions (columns)
-        # Shape: [batch_size, max_length]
-        key_mask = torch.arange(max_length, device=sequence_lengths.device).expand(batch_size, max_length)
-        key_mask = key_mask < sequence_lengths.unsqueeze(1)
-        
-        # Expand key_mask to [batch_size, 1, 1, max_length]
-        # This will be broadcast across all query positions
-        key_mask = key_mask.unsqueeze(1).unsqueeze(1)
-        
-        # Create the attention mask of shape [batch_size, 1, max_length, max_length]
-        # by broadcasting key_mask across all query positions
-        attention_mask = key_mask.expand(batch_size, 1, max_length, max_length)
-        
-        # Convert boolean mask to float mask:
-        # - True (valid key positions) -> 0.0 (no change to attention scores)
-        # - False (padding key positions) -> -inf (will become 0 after softmax)
-        attention_mask_float = torch.where(attention_mask, 
-                                        True,
-                                        False)
-        
-        return attention_mask_float
+        return logits, n_windows
 
     def transform_data(self, features, n_time_steps, mode = 'train'):
         '''
@@ -522,321 +490,227 @@ class BrainToTextDecoder_Trainer:
                 smooth_kernel_std = self.transform_args['smooth_kernel_std'],
                 smooth_kernel_size= self.transform_args['smooth_kernel_size'],
                 )
-            
+
+        # Time masking: hide random stretches of each trial so the model can't rely on any one moment.
+        # Based on Feghhi et al. 2025, https://arxiv.org/abs/2507.02800
+        n_masks = self.transform_args.get('time_mask_n', 0)
+        if mode == 'train' and n_masks > 0:
+            lengths = n_time_steps[:, None].float()
+            widths = torch.rand(batch_size, n_masks, device=self.device) * self.transform_args['time_mask_max_frac'] * lengths
+            starts = torch.rand(batch_size, n_masks, device=self.device) * (lengths - widths)
+            t = torch.arange(features.shape[1], device=self.device)[None, None]
+            hidden = ((t >= starts[..., None]) & (t < (starts + widths)[..., None])).any(dim=1)
+            features = features.masked_fill(hidden[..., None], 0.0)
         
         return features, n_time_steps
 
     def train(self):
         '''
-        Train the model 
+        Train the model. Every validation step adds a line to metrics.csv and updates results.json,
+        so the results survive even if the session is cut off.
         '''
-
-        # Set model to train mode (specificially to make sure dropout layers are engaged)
-        self.model.train()
-
-        # create vars to track performance
-        train_losses = []
-        val_losses = []
-        val_PERs = []
-        val_results = []
-
-        val_steps_since_improvement = 0
-
-        # training params 
-        save_best_checkpoint = self.args.get('save_best_checkpoint', True)
-        early_stopping = self.args.get('early_stopping', True)
-
+        n_batches = self.args['num_training_batches']
         accumulation_steps = self.args.get('accumulation_steps', 1)
+        max_seconds = self.args.get('max_hours', 1e9) * 3600
+        session_start = time.time()
+        seconds_before = self.seconds_trained
 
-        n_supervision = self.args.get('n_supervision', 3)
-
-        early_stopping_val_steps = self.args['early_stopping_val_steps']
-
-        train_start_time = time.time()
-
-        grad_norm = 0.0
+        self.model.train()
         self.optimizer.zero_grad()
+        train_losses = []
+        grad_norm = 0.0
 
-        # train for specified number of batches
-        for i, batch in enumerate(self.train_loader):
-            
-            self.model.train()
-            
-            # Train step
-            start_time = time.time() 
+        for i, batch in enumerate(self.train_loader, start=self.start_batch):
 
-            # Move data to device
             features = batch['input_features'].to(self.device)
             labels = batch['seq_class_ids'].to(self.device)
             n_time_steps = batch['n_time_steps'].to(self.device)
             phone_seq_lens = batch['phone_seq_lens'].to(self.device)
-            day_indicies = batch['day_indicies'].to(self.device)
+            day_indicies = batch['day_indicies']
 
-            # Use autocast for efficiency
-            with torch.autocast(device_type = "cuda", enabled = self.args['use_amp'], dtype = torch.bfloat16):
+            with torch.autocast(device_type = self.device.type, enabled = self.use_amp, dtype = self.amp_dtype):
 
                 # Apply augmentations to the data
                 features, n_time_steps = self.transform_data(features, n_time_steps, 'train')
+                logits, n_windows = self.run_model(features, n_time_steps, day_indicies)
 
-                adjusted_lens = ((n_time_steps - self.args['model']['patch_size']) / self.args['model']['patch_stride'] + 1).to(torch.int32)
+            # Calculate CTC loss, in full precision
+            loss = self.ctc_loss(
+                log_probs = torch.permute(logits.float().log_softmax(2), [1, 0, 2]),
+                targets = labels,
+                input_lengths = n_windows,
+                target_lengths = phone_seq_lens
+            ).mean()
 
-                if isinstance(self.model, CnnTransformerDecoder):
-                    max_seq_len = int((features.shape[1] - self.args['model']['patch_size']) / self.args['model']['patch_stride']) + 1
-                    mask = torch.arange(max_seq_len, device=self.device).expand(features.shape[0], max_seq_len) >= adjusted_lens.unsqueeze(1)
-                    logits = self.model(features, day_indicies, src_key_padding_mask=mask)
-                else:
-                    # Get phoneme predictions 
-                    logits = self.model(features, day_indicies)
+            self.scaler.scale(loss / accumulation_steps).backward()
+            train_losses.append(loss.item())
 
-                # Calculate CTC Loss
-                loss = self.ctc_loss(
-                    log_probs = torch.permute(logits.log_softmax(2), [1, 0, 2]),
-                    targets = labels,
-                    input_lengths = adjusted_lens,
-                    target_lengths = phone_seq_lens
-                    )
-                    
-                loss = torch.mean(loss) # take mean loss over batches
-
-                loss = loss / accumulation_steps
-                loss.backward()
-                current_loss_val = loss.detach().item()
-
-            if ((i + 1) % accumulation_steps == 0) or (i + 1 == len(self.train_loader)):
-                # Clip gradient
-                if self.args['grad_norm_clip_value'] > 0: 
-                    grad_norm = torch.nn.utils.clip_grad_norm_(self.model.parameters(), 
-                                                    max_norm = self.args['grad_norm_clip_value'],
-                                                    error_if_nonfinite = False,
-                                                    foreach = True
-                                                    )
-
-                self.optimizer.step()
-                self.learning_rate_scheduler.step()
+            # Update the weights once enough batches have been added up
+            if (i + 1) % accumulation_steps == 0 or i + 1 == n_batches:
+                self.scaler.unscale_(self.optimizer)
+                if self.args['grad_norm_clip_value'] > 0:
+                    grad_norm = torch.nn.utils.clip_grad_norm_(self.model.parameters(),
+                                                               max_norm = self.args['grad_norm_clip_value']).item()
+                # the scaler skips this step by itself if a gradient overflowed
+                scale_before = self.scaler.get_scale()
+                self.scaler.step(self.optimizer)
+                self.scaler.update()
+                if self.scaler.get_scale() >= scale_before:
+                    self.learning_rate_scheduler.step()
                 self.optimizer.zero_grad()
-            
-            # Save training metrics 
-            train_step_duration = time.time() - start_time
-            train_losses.append(loss.detach().item() * accumulation_steps)
 
-            # Incrementally log training progress
+            # Log training progress
             if i % self.args['batches_per_train_log'] == 0:
-                self.logger.info(f'Train batch {i}: ' +
-                        f'loss: {(current_loss_val * accumulation_steps):.2f} ' +
-                        f'grad norm: {grad_norm:.2f} '
-                        f'time: {train_step_duration:.3f}')
+                self.logger.info(f'Train batch {i}: loss: {loss.item():.2f} grad norm: {grad_norm:.2f} '
+                                 f'time: {(time.time() - session_start) / (i - self.start_batch + 1):.3f} s/batch')
 
-            # Incrementally run a test step
-            if i % self.args['batches_per_val_step'] == 0 or i == ((self.args['num_training_batches'] - 1)):
-                self.logger.info(f"Running test after training batch: {i}")
-                
-                # Calculate metrics on val data
-                start_time = time.time()
-                val_metrics = self.validation(loader = self.val_loader, return_logits = self.args['save_val_logits'], return_data = self.args['save_val_data'])
-                val_step_duration = time.time() - start_time
+            # Validate every so often and at the very end
+            finished = i + 1 == n_batches
+            if (i + 1) % self.args['batches_per_val_step'] == 0 or finished:
+                val_metrics = self.validation(self.val_loader)
+                self.model.train()
+                self.seconds_trained = seconds_before + time.time() - session_start
+                self.record_validation(i + 1, np.mean(train_losses), val_metrics, finished)
+                train_losses = []
+                self.save_last_checkpoint(i + 1, self.seconds_trained)
 
+                # Stop cleanly before the session runs out, to be resumed later
+                if not finished and time.time() - session_start > max_seconds:
+                    self.logger.info(f'Reached the time limit at batch {i + 1} of {n_batches}. '
+                                     f'Run the same command with --resume to continue.')
+                    return False
 
-                # Log info 
-                self.logger.info(f'Val batch {i}: ' +
-                        f'PER (avg): {val_metrics["avg_PER"]:.4f} ' +
-                        f'CTC Loss (avg): {val_metrics["avg_loss"]:.4f} ' +
-                        f'time: {val_step_duration:.3f}')
-                
-                if self.args['log_individual_day_val_PER']:
-                    for day in val_metrics['day_PERs'].keys():
-                        self.logger.info(f"{self.args['dataset']['sessions'][day]} val PER: {val_metrics['day_PERs'][day]['total_edit_distance'] / val_metrics['day_PERs'][day]['total_seq_length']:0.4f}")
+        self.logger.info(f'Best val PER: {self.best_val_PER:.4f}')
+        self.logger.info(f'Total training time: {self.seconds_trained / 60:.1f} minutes')
+        return True
 
-                # Save metrics 
-                val_PERs.append(val_metrics['avg_PER'])
-                val_losses.append(val_metrics['avg_loss'])
-                val_results.append(val_metrics)
+    def record_validation(self, batch, train_loss, val_metrics, finished):
+        ''' Log a validation step, keep the best model and update metrics.csv and results.json '''
+        per, loss = val_metrics['avg_PER'], val_metrics['avg_loss']
+        self.logger.info(f'Val batch {batch}: PER: {per:.4f} CTC loss: {loss:.4f} '
+                         f'edit distance: {val_metrics["edit_distance"]} phonemes: {val_metrics["n_phonemes"]}')
+        for true, pred in val_metrics['examples']:
+            self.logger.info(f'  True: {true}')
+            self.logger.info(f'  Pred: {pred}')
 
-                # Determine if new best day. Based on if PER is lower, or in the case of a PER tie, if loss is lower
-                new_best = False
-                if val_metrics['avg_PER'] < self.best_val_PER:
-                    self.logger.info(f"New best test PER {self.best_val_PER:.4f} --> {val_metrics['avg_PER']:.4f}")
-                    self.best_val_PER = val_metrics['avg_PER']
-                    self.best_val_loss = val_metrics['avg_loss']
-                    new_best = True
-                elif val_metrics['avg_PER'] == self.best_val_PER and (val_metrics['avg_loss'] < self.best_val_loss): 
-                    self.logger.info(f"New best test loss {self.best_val_loss:.4f} --> {val_metrics['avg_loss']:.4f}")
-                    self.best_val_loss = val_metrics['avg_loss']
-                    new_best = True
+        # Keep the best model. If the PER is tied, the lower loss wins
+        if (per, loss) < (self.best_val_PER, self.best_val_loss):
+            self.best_val_PER, self.best_val_loss = per, loss
+            self.best = {
+                'batch' : batch,
+                'PER' : per,
+                'edit_distance' : val_metrics['edit_distance'],
+                'n_phonemes' : val_metrics['n_phonemes'],
+                'day_PER' : val_metrics['day_PER'],
+            }
+            self.save_best_model()
 
-                if new_best:
+        metrics_path = os.path.join(self.args['output_dir'], 'metrics.csv')
+        new_file = not os.path.exists(metrics_path)
+        with open(metrics_path, 'a', newline='') as f:
+            writer = csv.writer(f)
+            if new_file:
+                writer.writerow(['batch', 'train_loss', 'val_loss', 'val_PER', 'learning_rate', 'hours'])
+            writer.writerow([batch, f'{train_loss:.4f}', f'{loss:.4f}', f'{per:.4f}',
+                             f'{self.learning_rate_scheduler.get_last_lr()[-1]:.6f}', f'{self.seconds_trained / 3600:.3f}'])
 
-                    # Checkpoint if metrics have improved 
-                    if save_best_checkpoint:
-                        self.logger.info(f"Checkpointing model")
-                        self.save_model_checkpoint(f'{self.args["checkpoint_dir"]}/best_checkpoint', self.best_val_PER, self.best_val_loss)
+        with open(os.path.join(self.args['output_dir'], 'results.json'), 'w') as f:
+            json.dump({
+                'model' : self.args['model']['type'],
+                'shared_day_layer' : self.args['model'].get('shared_day_layer', False),
+                'parameters' : sum(p.numel() for p in self.model.parameters()),
+                'finished' : finished,
+                'batches_trained' : batch,
+                'batch_size' : self.args['dataset']['batch_size'] * self.args.get('accumulation_steps', 1),
+                'hours' : round(self.seconds_trained / 3600, 2),
+                'final_PER' : per,
+                'best' : self.best,
+            }, f, indent=2)
 
-                    # save validation metrics to pickle file
-                    if self.args['save_val_metrics']:
-                        with open(f'{self.args["checkpoint_dir"]}/val_metrics.pkl', 'wb') as f:
-                            pickle.dump(val_metrics, f) 
+    def benchmark(self, n):
+        ''' Time n training batches and one validation pass without saving anything '''
+        self.args['batches_per_val_step'] = 10 ** 9
+        warmup = max(1, n // 5)
+        self.model.train()
+        for i, batch in enumerate(self.train_loader):
+            if i == warmup:
+                start = time.time()
+            if i == n:
+                break
+            with torch.autocast(device_type = self.device.type, enabled = self.use_amp, dtype = self.amp_dtype):
+                features, n_time_steps = self.transform_data(batch['input_features'].to(self.device), batch['n_time_steps'].to(self.device), 'train')
+                logits, n_windows = self.run_model(features, n_time_steps, batch['day_indicies'])
+            loss = self.ctc_loss(torch.permute(logits.float().log_softmax(2), [1, 0, 2]), batch['seq_class_ids'].to(self.device),
+                                 n_windows, batch['phone_seq_lens'].to(self.device)).mean()
+            self.scaler.scale(loss).backward()
+            self.scaler.step(self.optimizer)
+            self.scaler.update()
+            self.optimizer.zero_grad()
+            loss.item()
+        seconds_per_batch = (time.time() - start) / (n - warmup)
+        start = time.time()
+        self.validation(self.val_loader)
+        result = {'model' : self.args['model']['type'], 'seconds_per_batch' : seconds_per_batch,
+                  'seconds_per_validation' : time.time() - start}
+        if self.device.type == 'cuda':
+            result['peak_memory_gb'] = torch.cuda.max_memory_allocated() / 1e9
+        with open(os.path.join(self.args['output_dir'], 'benchmark.json'), 'w') as f:
+            json.dump(result, f, indent=2)
+        self.logger.info(f'Benchmark: {result}')
+        return result
 
-                    val_steps_since_improvement = 0
-                    
-                else:
-                    val_steps_since_improvement +=1
-
-                # Optionally save this validation checkpoint, regardless of performance
-                if self.args['save_all_val_steps']:
-                    self.save_model_checkpoint(f'{self.args["checkpoint_dir"]}/checkpoint_batch_{i}', val_metrics['avg_PER'])
-
-                # Early stopping 
-                if early_stopping and (val_steps_since_improvement >= early_stopping_val_steps):
-                    self.logger.info(f'Overall validation PER has not improved in {early_stopping_val_steps} validation steps. Stopping training early at batch: {i}')
-                    break
-                
-        # Log final training steps 
-        training_duration = time.time() - train_start_time
-
-
-        self.logger.info(f'Best avg val PER achieved: {self.best_val_PER:.5f}')
-        self.logger.info(f'Total training time: {(training_duration / 60):.2f} minutes')
-
-        # Save final model 
-        if self.args['save_final_model']:
-            self.save_model_checkpoint(f'{self.args["checkpoint_dir"]}/final_checkpoint_batch_{i}', val_PERs[-1])
-
-        train_stats = {}
-        train_stats['train_losses'] = train_losses
-        train_stats['val_losses'] = val_losses 
-        train_stats['val_PERs'] = val_PERs
-        train_stats['val_metrics'] = val_results
-
-        return train_stats
-
-    def validation(self, loader, return_logits = False, return_data = False):
+    def validation(self, loader):
         '''
-        Calculate metrics on the validation dataset
+        Calculate the phoneme error rate (PER) and loss on the validation dataset
         '''
         self.model.eval()
 
-        metrics = {}
-        
-        # Record metrics
-        if return_logits: 
-            metrics['logits'] = []
-            metrics['n_time_steps'] = []
+        losses = []
+        examples = []
+        # [edit distance, number of phonemes] for each day
+        days = {}
 
-        if return_data: 
-            metrics['input_features'] = []
-
-        metrics['decoded_seqs'] = []
-        metrics['true_seq'] = []
-        metrics['phone_seq_lens'] = []
-        metrics['transcription'] = []
-        metrics['losses'] = []
-        metrics['block_nums'] = []
-        metrics['trial_nums'] = []
-        metrics['day_indicies'] = []
-
-        total_edit_distance = 0
-        total_seq_length = 0
-
-        # Calculate PER for each specific day
-        day_per = {}
-        for d in range(len(self.args['dataset']['sessions'])):
-            if self.args['dataset']['dataset_probability_val'][d] == 1: 
-                day_per[d] = {'total_edit_distance' : 0, 'total_seq_length' : 0}
-
-        for i, batch in enumerate(loader):        
-
-            features = batch['input_features'].to(self.device)
-            labels = batch['seq_class_ids'].to(self.device)
-            n_time_steps = batch['n_time_steps'].to(self.device)
-            phone_seq_lens = batch['phone_seq_lens'].to(self.device)
-            day_indicies = batch['day_indicies'].to(self.device)
-
-            # Determine if we should perform validation on this batch
-            day = day_indicies[0].item()
-            if self.args['dataset']['dataset_probability_val'][day] == 0: 
-                if self.args['log_val_skip_logs']:
-                    self.logger.info(f"Skipping validation on day {day}")
-                continue
-            
-            with torch.no_grad():
-
-                with torch.autocast(device_type = "cuda", enabled = self.args['use_amp'], dtype = torch.bfloat16):
-                    features, n_time_steps = self.transform_data(features, n_time_steps, 'val')
-
-                    adjusted_lens = ((n_time_steps - self.args['model']['patch_size']) / self.args['model']['patch_stride'] + 1).to(torch.int32)
-
-                    logits = self.model(features, day_indicies)
-    
-                    loss = self.ctc_loss(
-                        torch.permute(logits.log_softmax(2), [1, 0, 2]),
-                        labels,
-                        adjusted_lens,
-                        phone_seq_lens,
-                    )
-                    loss = torch.mean(loss)
-
-                metrics['losses'].append(loss.cpu().detach().numpy())
-
-                # Calculate PER per day and also avg over entire validation set
-                batch_edit_distance = 0 
-                decoded_seqs = []
-                for iterIdx in range(logits.shape[0]):
-                    decoded_seq = torch.argmax(logits[iterIdx, 0 : adjusted_lens[iterIdx], :].clone().detach(),dim=-1)
-                    decoded_seq = torch.unique_consecutive(decoded_seq, dim=-1)
-                    decoded_seq = decoded_seq.cpu().detach().numpy()
-                    decoded_seq = np.array([i for i in decoded_seq if i != 0])
-
-                    trueSeq = np.array(
-                        labels[iterIdx][0 : phone_seq_lens[iterIdx]].cpu().detach()
-                    )
-
-                    if i == 0 and iterIdx < 3:
-                        print(f"\nDEBUG PREDICTIONS (Item {iterIdx}):")
-                    
-                        try:
-                            true_str = " ".join([LOGIT_TO_PHONEME[int(p)] for p in trueSeq])
-                            pred_str = " ".join([LOGIT_TO_PHONEME[int(p)] for p in decoded_seq])
-                        except IndexError:
-                            true_str = f"Error converting: {trueSeq}"
-                            pred_str = f"Error converting: {decoded_seq}"
-
-                        print(f"True: {true_str}")
-                        print(f"Pred: {pred_str}")
-                        print("-" * 30)
-            
-                    batch_edit_distance += F.edit_distance(decoded_seq, trueSeq)
-
-                    decoded_seqs.append(decoded_seq)
-
+        for batch in loader:
             day = batch['day_indicies'][0].item()
-                
-            day_per[day]['total_edit_distance'] += batch_edit_distance
-            day_per[day]['total_seq_length'] += torch.sum(phone_seq_lens).item()
+            if self.args['dataset']['dataset_probability_val'][day] == 0:
+                continue
 
+            labels = batch['seq_class_ids']
+            phone_seq_lens = batch['phone_seq_lens']
 
-            total_edit_distance += batch_edit_distance
-            total_seq_length += torch.sum(phone_seq_lens)
+            with torch.no_grad():
+                with torch.autocast(device_type = self.device.type, enabled = self.use_amp, dtype = self.amp_dtype):
+                    features, n_time_steps = self.transform_data(batch['input_features'].to(self.device),
+                                                                 batch['n_time_steps'].to(self.device), 'val')
+                    logits, n_windows = self.run_model(features, n_time_steps, batch['day_indicies'])
 
-            # Record metrics
-            if return_logits: 
-                metrics['logits'].append(logits.cpu().float().numpy()) # Will be in bfloat16 if AMP is enabled, so need to set back to float32
-                metrics['n_time_steps'].append(adjusted_lens.cpu().numpy())
+                loss = self.ctc_loss(
+                    torch.permute(logits.float().log_softmax(2), [1, 0, 2]),
+                    labels.to(self.device),
+                    n_windows,
+                    phone_seq_lens.to(self.device),
+                )
+            losses += loss.tolist()
 
-            if return_data: 
-                metrics['input_features'].append(batch['input_features'].cpu().numpy()) 
+            best_paths = logits.argmax(dim=-1).cpu()
+            for path, length, label, label_length in zip(best_paths, n_windows.tolist(), labels, phone_seq_lens.tolist()):
+                # greedy CTC decoding: merge repeats, then drop blanks
+                pred = [p for p in torch.unique_consecutive(path[:length]).tolist() if p != 0]
+                true = label[:label_length].tolist()
 
-            metrics['decoded_seqs'].append(decoded_seqs)
-            metrics['true_seq'].append(batch['seq_class_ids'].cpu().numpy())
-            metrics['phone_seq_lens'].append(batch['phone_seq_lens'].cpu().numpy())
-            metrics['transcription'].append(batch['transcriptions'].cpu().numpy())
-            metrics['losses'].append(loss.detach().item())
-            metrics['block_nums'].append(batch['block_nums'].numpy())
-            metrics['trial_nums'].append(batch['trial_nums'].numpy())
-            metrics['day_indicies'].append(batch['day_indicies'].cpu().numpy())
+                totals = days.setdefault(day, [0, 0])
+                totals[0] += edit_distance(pred, true)
+                totals[1] += len(true)
+                if len(examples) < 2:
+                    examples.append((' '.join(LOGIT_TO_PHONEME[p] for p in true), ' '.join(LOGIT_TO_PHONEME[p] for p in pred)))
 
-        avg_PER = total_edit_distance / total_seq_length
-
-        metrics['day_PERs'] = day_per
-        metrics['avg_PER'] = avg_PER.item()
-        metrics['avg_loss'] = np.mean(metrics['losses'])
-
-        return metrics
+        total_distance = sum(d for d, _ in days.values())
+        total_phonemes = sum(n for _, n in days.values())
+        return {
+            'avg_PER' : total_distance / total_phonemes,
+            'avg_loss' : float(np.mean(losses)),
+            'edit_distance' : total_distance,
+            'n_phonemes' : total_phonemes,
+            'day_PER' : {self.args['dataset']['sessions'][d] : e / n for d, (e, n) in sorted(days.items())},
+            'examples' : examples,
+        }

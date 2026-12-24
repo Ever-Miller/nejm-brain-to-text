@@ -7,3 +7,8 @@
 
 # ignore ds_store files
 .DS_Store
+
+# large training outputs
+checkpoint/
+*.out
+__pycache__/
